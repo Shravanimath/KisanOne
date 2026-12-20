@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+coverage/
+htmlcov/
+
+# Node / frontend tooling
+node_modules/
+dist/
+build/
+
+# AWS SAM / local state / temp
+.aws-sam/
+samconfig.toml
+.local_state.json
+*.tmp
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Secrets / environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials

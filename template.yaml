@@ -1,0 +1,551 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  KisanOne (PaalaAlert) - Serverless winter frost early-warning system
+  for small farmers in North India (Bedrock advice, Polly Hindi voice alerts,
+  private S3 MP3 lifecycle, re-check schedules, and token-based feedback loop).
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: "amazon.nova-micro-v1:0"
+    Description: >
+      Amazon Bedrock Converse API model ID enabled in ap-south-1.
+      Verify available IDs with:
+      aws bedrock list-foundation-models --region ap-south-1 --by-output-modality TEXT
+      Leave empty to always use Hindi/English template fallback.
+  PollyEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Optional Amazon Polly MP3 voice alerts (requires Polly access on the AWS account).
+      Defaults to 'false' so AWS Free accounts do not hit SubscriptionRequiredException;
+      the dashboard automatically uses the free browser Web Speech API fallback.
+  PollyVoiceId:
+    Type: String
+    Default: "Kajal"
+    Description: >
+      Amazon Polly Hindi voice ID. Documented ap-south-1 voices: Kajal (neural), Aditi (standard).
+      Verify after login with: aws polly describe-voices --region ap-south-1 --language-code hi-IN
+  PollyEngine:
+    Type: String
+    Default: "neural"
+    AllowedValues: ["neural", "standard"]
+    Description: Amazon Polly synthesis engine (neural for Kajal, standard for Aditi).
+  UseSampleData:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      When 'true', Lambdas use built-in/fixture data instead of live Open-Meteo/SNS/Bedrock/Polly.
+  MultiModelEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Stretch flag: when 'true', compare multiple Open-Meteo weather models to adjust confidence.
+  AllowedOrigin:
+    Type: String
+    Default: "*"
+    Description: >
+      CORS allowed origin for the frontend (set to your Amplify URL in production).
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 20
+    MemorySize: 256
+    CodeUri: src/
+    Tags:
+      Project: PaalaAlert
+    Environment:
+      Variables:
+        FARMERS_TABLE: !Ref FarmersTable
+        ALERTS_TABLE: !Ref AlertsTable
+        FEEDBACK_TABLE: !Ref FeedbackTable
+        FEEDBACK_TOKENS_TABLE: !Ref FeedbackTokensTable
+        ALERTS_TOPIC_ARN: !Ref AlertsTopic
+        VOICE_BUCKET: !Ref VoiceAlertsBucket
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        POLLY_ENABLED: !Ref PollyEnabled
+        POLLY_VOICE_ID: !Ref PollyVoiceId
+        POLLY_ENGINE: !Ref PollyEngine
+        USE_SAMPLE_DATA: !Ref UseSampleData
+        MULTI_MODEL_ENABLED: !Ref MultiModelEnabled
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Data storage (on-demand DynamoDB — zero idle hourly cost)
+  # ---------------------------------------------------------------------------
+  FarmersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: farmerId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: farmerId
+          KeyType: HASH
+      Tags:
+        - Key: Project
+          Value: PaalaAlert
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: farmerId
+          AttributeType: S
+        - AttributeName: date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: farmerId
+          KeyType: HASH
+        - AttributeName: date
+          KeyType: RANGE
+      Tags:
+        - Key: Project
+          Value: PaalaAlert
+
+  FeedbackTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: farmerId
+          AttributeType: S
+        - AttributeName: date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: farmerId
+          KeyType: HASH
+        - AttributeName: date
+          KeyType: RANGE
+      Tags:
+        - Key: Project
+          Value: PaalaAlert
+
+  FeedbackTokensTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: token
+          AttributeType: S
+      KeySchema:
+        - AttributeName: token
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: PaalaAlert
+
+  # ---------------------------------------------------------------------------
+  # Private S3 bucket for Polly MP3 voice alerts (auto-deleted after 3 days)
+  # ---------------------------------------------------------------------------
+  VoiceAlertsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteVoiceAlertsAfter3Days
+            Status: Enabled
+            Prefix: alerts/
+            ExpirationInDays: 3
+      Tags:
+        - Key: Project
+          Value: PaalaAlert
+
+  # ---------------------------------------------------------------------------
+  # Notifications (ONE SNS topic; per-farmer email filterPolicy on farmerId)
+  # ---------------------------------------------------------------------------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: "KisanOne Frost Alerts"
+      Tags:
+        - Key: Project
+          Value: PaalaAlert
+
+  # ---------------------------------------------------------------------------
+  # API Gateway HTTP API (lower cost than REST API) with CORS
+  # ---------------------------------------------------------------------------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+      Tags:
+        Project: PaalaAlert
+
+  # ---------------------------------------------------------------------------
+  # Lambda: checker (scheduled by EventBridge at 17:30, 22:00, and 02:00 IST)
+  # ---------------------------------------------------------------------------
+  CheckerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: checker.handler.lambda_handler
+      Description: Evaluates overnight frost risk, writes Bedrock advice, synthesizes Polly MP3, and sends de-duplicated SNS alerts.
+      Timeout: 60
+      Environment:
+        Variables:
+          # Safe to reference HttpApi here (ApiFunction holds HttpApi events -> no cycle).
+          PUBLIC_API_BASE_URL: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+      Policies:
+        - Statement:
+            - Sid: ReadFarmers
+              Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:GetItem
+              Resource: !GetAtt FarmersTable.Arn
+            - Sid: ReadWriteAlertsAndMeta
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt AlertsTable.Arn
+            - Sid: CreateFeedbackTokens
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt FeedbackTokensTable.Arn
+            - Sid: PublishFrostAlerts
+              Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref AlertsTopic
+            - Sid: SynthesizeHindiVoice
+              Effect: Allow
+              Action:
+                - polly:SynthesizeSpeech
+              # Amazon Polly SynthesizeSpeech does not support resource-level ARNs.
+              Resource: "*"
+            - Sid: WriteAndPresignVoiceAlerts
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub "${VoiceAlertsBucket.Arn}/alerts/*"
+            - Sid: InvokeBedrockAdviceOnly
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+      Events:
+        EveningAlertSchedule:
+          Type: Schedule
+          Properties:
+            # 17:30 IST = 12:00 UTC daily
+            Schedule: "cron(0 12 * * ? *)"
+            Description: Primary evening frost alert run at 17:30 IST
+            Input: '{"mode":"evening_alert","clearSimulation":true}'
+            Enabled: true
+        Recheck2200Schedule:
+          Type: Schedule
+          Properties:
+            # 22:00 IST = 16:30 UTC daily
+            Schedule: "cron(30 16 * * ? *)"
+            Description: Late-evening re-check at 22:00 IST (alerts only if risk worsens)
+            Input: '{"mode":"recheck_2200","clearSimulation":true}'
+            Enabled: true
+        Recheck0200Schedule:
+          Type: Schedule
+          Properties:
+            # 02:00 IST = 20:30 UTC daily
+            Schedule: "cron(30 20 * * ? *)"
+            Description: Pre-dawn re-check at 02:00 IST (alerts only if risk worsens)
+            Input: '{"mode":"recheck_0200","clearSimulation":true}'
+            Enabled: true
+
+  # ---------------------------------------------------------------------------
+  # Lambda: api (REST endpoints behind HTTP API)
+  # ---------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: api.handler.lambda_handler
+      Description: REST API for KisanOne frontend dashboard and farmer feedback links.
+      Policies:
+        - Statement:
+            - Sid: ManageFarmers
+              Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt FarmersTable.Arn
+            - Sid: ReadAlertsAndToggleSimulation
+              Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt AlertsTable.Arn
+            - Sid: ValidateFeedbackTokens
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt FeedbackTokensTable.Arn
+            - Sid: RecordAndReadFeedback
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Scan
+              Resource: !GetAtt FeedbackTable.Arn
+            - Sid: ManageFarmerSubscriptions
+              Effect: Allow
+              Action:
+                - sns:Subscribe
+                - sns:Unsubscribe
+              Resource: !Ref AlertsTopic
+            - Sid: PresignVoiceAlertsReadOnly
+              Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${VoiceAlertsBucket.Arn}/alerts/*"
+            - Sid: InvokeBedrockAdviceOnly
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /health
+            Method: GET
+        ListFarmers:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /farmers
+            Method: GET
+        CreateFarmer:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /farmers
+            Method: POST
+        DeleteFarmer:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /farmers/{id}
+            Method: DELETE
+        GetRisk:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /risk
+            Method: GET
+        SimulateColdWave:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /simulate-cold-wave
+            Method: POST
+        ListAlerts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /alerts
+            Method: GET
+        SubmitFeedback:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /feedback
+            Method: GET
+        GetCatalog:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /catalog
+            Method: GET
+        GetCropSuggestions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /crop-suggestions
+            Method: GET
+        AuthRegister:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/register
+            Method: POST
+        AuthLogin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/login
+            Method: POST
+        AuthLogout:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/logout
+            Method: POST
+        GetMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /me
+            Method: GET
+        UpdateMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /me
+            Method: PUT
+        DeleteMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /me
+            Method: DELETE
+        ListFields:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fields
+            Method: GET
+        CreateField:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fields
+            Method: POST
+        CreateFieldWithCrops:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fields-with-crops
+            Method: POST
+        UpdateFieldWithCrops:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fields/{id}/with-crops
+            Method: PUT
+        GetField:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fields/{id}
+            Method: GET
+        UpdateField:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fields/{id}
+            Method: PUT
+        DeleteField:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /fields/{id}
+            Method: DELETE
+        ListPlantings:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /plantings
+            Method: GET
+        CreatePlanting:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /plantings
+            Method: POST
+        UpdatePlanting:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /plantings/{id}
+            Method: PUT
+        DeletePlanting:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /plantings/{id}
+            Method: DELETE
+        GetMyRisk:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /my-risk
+            Method: GET
+        GetMyAlerts:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /my-alerts
+            Method: GET
+        MarkMyAlertRead:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /my-alerts/read
+            Method: POST
+        FeedbackSummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /feedback-summary
+            Method: GET
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL of the KisanOne HTTP API (paste into frontend/config.js)
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  AlertsTopicArn:
+    Description: Single SNS topic ARN for per-farmer filtered email alerts
+    Value: !Ref AlertsTopic
+  VoiceAlertsBucketName:
+    Description: Private S3 bucket storing Polly MP3 alerts (3-day lifecycle auto-delete)
+    Value: !Ref VoiceAlertsBucket
+  FarmersTableName:
+    Description: DynamoDB table storing registered farmers
+    Value: !Ref FarmersTable
+  AlertsTableName:
+    Description: DynamoDB table storing de-duplicated alert history, simulation flag, and lastCheckedAt
+    Value: !Ref AlertsTable
+  FeedbackTableName:
+    Description: DynamoDB table storing farmer Yes/No ground-truth frost reports
+    Value: !Ref FeedbackTable
+  FeedbackTokensTableName:
+    Description: DynamoDB table storing TTL-expiring random feedback tokens
+    Value: !Ref FeedbackTokensTable
+  CheckerFunctionName:
+    Description: Lambda function name for manual test invocation
+    Value: !Ref CheckerFunction

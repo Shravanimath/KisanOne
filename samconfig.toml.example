@@ -1,0 +1,10 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "kisanone-paala-alert"
+region = "ap-south-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+tags = "Project=PaalaAlert"
+parameter_overrides = "BedrockModelId=amazon.nova-micro-v1:0 PollyEnabled=false PollyVoiceId=Kajal PollyEngine=neural UseSampleData=false MultiModelEnabled=false AllowedOrigin=*"

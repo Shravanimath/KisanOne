@@ -1,0 +1,4 @@
+{
+  "error": true,
+  "reason": "Simulated Open-Meteo API failure (timeout / HTTP 503) for fallback testing."
+}

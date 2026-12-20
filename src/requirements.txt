@@ -1,0 +1,3 @@
+# Runtime dependencies for AWS Lambda (Python 3.12).
+# Deliberately empty: we use Python stdlib (urllib, json, datetime) and
+# Lambda's pre-installed boto3 to keep deployments fast and minimal.
